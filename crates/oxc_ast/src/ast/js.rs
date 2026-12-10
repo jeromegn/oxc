@@ -807,6 +807,8 @@ pub enum AssignmentTarget<'a> {
 #[generate_derive(CloneIn, Dummy, ReplaceWith, TakeIn)]
 #[generate_derive(ContentEq, ESTree, GetAddress, GetNodeId, GetSpan, GetSpanMut)]
 pub enum SimpleAssignmentTarget<'a> {
+    /// Annex B.3.6: sloppy calls used as assignment targets throw at runtime.
+    CallExpression(Box<'a, CallExpression<'a>>) = 5,
     AssignmentTargetIdentifier(Box<'a, IdentifierReference<'a>>) = 0,
     TSAsExpression(Box<'a, TSAsExpression<'a>>) = 1,
     TSSatisfiesExpression(Box<'a, TSSatisfiesExpression<'a>>) = 2,

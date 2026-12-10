@@ -74,6 +74,12 @@ mod error_handler;
 mod modifiers;
 mod module_record;
 mod state;
+mod preparse;
+mod statement_regions;
+mod streaming;
+pub use streaming::{StatementEvent, StatementParseReturn, MAX_AUTOMATIC_STREAM_BODIES};
+pub use statement_regions::StatementRegions;
+pub use preparse::{FunctionBodySummary, SummaryChild, SummaryDeclaration, SummaryName, SummaryReference, SummaryScope};
 
 mod js;
 mod jsx;
@@ -213,6 +219,28 @@ pub struct ParserReturn<'a> {
 
     /// Whether the file is [flow](https://flow.org).
     pub is_flow_language: bool,
+
+    /// Diagnostic-only arena deltas, inclusive of nested function bodies.
+    pub function_body_allocations: Vec<(Span, usize)>,
+
+    /// Engine-only omitted literal leaves: full function span and original node estimate.
+    /// Consumers must emit these from original source, never from the empty AST body.
+    pub preparsed_functions: Vec<(Span, usize, bool)>,
+
+    /// Number of body summaries produced without scratch AST/semantic nodes.
+    pub preparsed_syntax_only: usize,
+
+    /// Static property spellings retained by the engine's body summaries.
+    pub preparsed_names: Vec<&'a str>,
+
+    /// Validated body facts, consumed by engine-only scope/catalog adapters.
+    /// Sorted by body start; no scratch arena reference survives here.
+    pub preparsed_scopes: Vec<oxc_ast::preparse::ScopeSummary<'a>>,
+
+    /// Binding/reference construction counts for semantic capacity hints.
+    /// Include validated packets and cloned fallback bodies. Speculative nodes
+    /// and duplicate declarations can over-count; these are not semantic IDs.
+    pub semantic_identifiers: (u32, u32),
 }
 
 /// Parse options
@@ -220,6 +248,10 @@ pub struct ParserReturn<'a> {
 /// You may provide options to the [`Parser`] using [`Parser::with_options`].
 #[derive(Debug, Clone, Copy)]
 pub struct ParseOptions {
+    /// Skip comment attachment, annotations and irregular-whitespace metadata.
+    /// Lexical validation and token newline flags remain enabled. Default: `false`.
+    pub skip_trivia: bool,
+
     /// Whether to parse regular expressions or not.
     ///
     /// Default: `false`
@@ -234,6 +266,9 @@ pub struct ParseOptions {
     ///
     /// [`return`]: oxc_ast::ast::ReturnStatement
     pub allow_return_outside_function: bool,
+
+    /// Inherit `new.target` from a direct eval caller without enabling return.
+    pub allow_new_target: bool,
 
     /// Emit [`ParenthesizedExpression`]s and [`TSParenthesizedType`] in AST.
     ///
@@ -267,6 +302,31 @@ pub struct ParseOptions {
     ///
     /// Default: `true`
     pub enable_ident_hashes: bool,
+
+    /// Account function body allocations; disabled in normal parsing.
+    pub measure_function_bodies: bool,
+
+    /// Engine-only literal-return leaf elision. Requires consuming `preparsed_functions`.
+    pub preparse_literal_functions: bool,
+
+    /// Engine-only, bounded full-grammar subtree preparsing. A successful callback
+    /// certifies semantic validation and deferred emission eligibility. The
+    /// returned body is a scope summary and must never be executed as an AST.
+    pub preparse_function_body: Option<fn(&oxc_ast::ast::Program<'_>) -> Option<FunctionBodySummary>>,
+
+    /// Engine-only syntax handler for a conservative, AST-free subtree grammar.
+    /// Unsupported bodies use the enclosing full parser and semantic checker.
+    /// Requires consuming scope packets exactly as for `preparse_function_body`.
+    pub preparse_syntax_only: bool,
+
+    /// Preserve one function's executable body while summarizing its children.
+    /// The start is a source byte offset, not a body-brace offset.
+    pub preparse_skip_function_start: Option<u32>,
+
+    /// Keep bounded, apparently invoked script-level function expressions as
+    /// executable syntax. This is a preparation hint; the AST consumer still
+    /// checks the actual call expression before choosing eager bytecode.
+    pub preparse_eager_invocations: bool,
 }
 
 impl Default for ParseOptions {
@@ -274,10 +334,18 @@ impl Default for ParseOptions {
         Self {
             #[cfg(feature = "regular_expression")]
             parse_regular_expression: false,
+            skip_trivia: false,
             allow_return_outside_function: false,
+            allow_new_target: false,
             preserve_parens: true,
             allow_v8_intrinsics: false,
             enable_ident_hashes: true,
+            measure_function_bodies: false,
+            preparse_literal_functions: false,
+            preparse_function_body: None,
+            preparse_syntax_only: false,
+            preparse_skip_function_start: None,
+            preparse_eager_invocations: false,
         }
     }
 }
@@ -294,6 +362,14 @@ pub struct Parser<'a, C: ParserConfig = NoTokensParserConfig> {
 }
 
 impl<'a> Parser<'a> {
+    /// Parse function-body statements into separately retireable regions.
+    pub fn parse_with_statement_regions(self, regions: &'a StatementRegions) -> ParserReturn<'a> {
+        let mut parser = ParserImpl::new(self.allocator, self.source_text, self.source_type,
+            self.options, self.config, parser_parse::UniquePromise::new());
+        parser.statement_regions = Some(regions);
+        parser.parse()
+    }
+
     /// Create a new [`Parser`]
     ///
     /// # Parameters
@@ -331,16 +407,123 @@ impl<'a, C: ParserConfig> Parser<'a, C> {
 
 mod parser_parse {
     use super::*;
+    use crate::js::FunctionKind;
+
+    /// The parent is suspended for this call. This parser owns all its cursor
+    /// state and returns owned facts or a deep-cloned body in the target arena.
+    /// No SourcePositions, tokens, diagnostics or scratch arena borrows escape.
+    /// Thus the two Sources cannot exchange positions (the reason for
+    /// UniquePromise's normal single-parser rule).
+    pub(super) fn summarize_function<'main>(
+        allocator: &Allocator,
+        target_ast: &ParserAstBuilder<'main>,
+        source: &str,
+        source_type: SourceType,
+        mut options: ParseOptions,
+        context: Context,
+        start: u32,
+        body_start: u32,
+        params: &oxc_ast::ast::FormalParameters<'_>,
+        id: Option<&oxc_ast::ast::BindingIdentifier<'_>>,
+        kind: FunctionKind,
+        arrow: bool,
+        callback: fn(&oxc_ast::ast::Program<'_>) -> Option<FunctionBodySummary>,
+        cache: &mut preparse::SummaryCache,
+    ) -> Option<(Span, Result<FunctionBodySummary, oxc_allocator::ArenaBox<'main, oxc_ast::ast::FunctionBody<'main>>>, bool)> {
+        use oxc_allocator::{ArenaVec, CloneIn};
+        use oxc_ast::ast::*;
+        let target = target_ast.allocator();
+        let profile = options.measure_function_bodies;
+        options.preparse_function_body = None;
+        options.preparse_literal_functions = false;
+        options.measure_function_bodies = false;
+        let mut parser = ParserImpl::new(allocator, source, source_type, options, NoTokensParserConfig, UniquePromise::new());
+        parser.lexer.seek_offset(body_start);
+        parser.bump_any();
+        parser.ctx = context.and_in(true).and_await(false).and_yield(false).and_new_target(!arrow || context.has_new_target());
+        parser.scratch_root = Some(start);
+        parser.summary_cache = std::mem::take(cache);
+        let result = (|| {
+        if options.preparse_syntax_only {
+            let errors = parser.errors_count();
+            let rejection = std::cell::Cell::new("token");
+            if let Some(summary) = parser.syntax_only_summary(start, params, id, kind, arrow, &rejection)
+                && parser.errors_count() == errors && parser.fatal_error.is_none()
+            {
+                return Some((summary.span, Ok(summary), true));
+            }
+            if profile {
+                eprintln!("preparse syntax fallback start={start} offset={} token={:?} reason={}", parser.cur_start(), parser.cur_kind(), rejection.get());
+            }
+            // Unsupported syntax stays in the enclosing parser, whose final
+            // semantic pass validates it in its actual lexical context. Avoid
+            // parsing a second AST here and cloning it into the main arena.
+            // Validated children remain cached for the eager parent to visit.
+            return None;
+        }
+        let id = id.map(|id| id.clone_in(allocator));
+        let params = oxc_allocator::ArenaBox::new_in(params.clone_in(allocator), &parser);
+        let body = parser.parse_function_body();
+        parser.check_unfinished_errors();
+        if parser.fatal_error.is_some() || parser.errors_count() != 0 { return None; }
+        let span = body.span;
+        let function_span = Span::new(start, span.end);
+        let statement = if arrow {
+            let expression = Expression::new_arrow_function_expression(function_span, false, None, params, None,
+                ArrowFunctionBody::FunctionBody(body), &parser);
+            Statement::ExpressionStatement(ExpressionStatement::boxed(function_span, expression, &parser))
+        } else {
+            let function_type = if kind == FunctionKind::Declaration { FunctionType::FunctionDeclaration } else { FunctionType::FunctionExpression };
+            let function = Function::boxed(function_span, function_type, id, false, false, false, None, None, params, None, Some(body), &parser);
+            if function.is_declaration() { Statement::FunctionDeclaration(function) }
+            else { Statement::ExpressionStatement(ExpressionStatement::boxed(function_span, Expression::FunctionExpression(function), &parser)) }
+        };
+        let mut statements = ArenaVec::new_in(&parser);
+        statements.push(statement);
+        let program = Program::new(Span::new(0, source.len() as u32), source_type, source,
+            ArenaVec::new_in(&parser), None, ArenaVec::new_in(&parser), statements, &parser);
+        program.node_id.set(oxc_syntax::node::NodeId::new(0));
+        let result = match callback(&program) {
+            Some(summary) => Ok(summary),
+            None => {
+                // An unsupported parent must let the outer parser visit its
+                // children independently; cloning the whole subtree would
+                // silently disable their summaries as well.
+                if parser.scratch_nested { return None; }
+                let body = match &program.body[0] {
+                    Statement::FunctionDeclaration(f) => f.body.as_ref().unwrap(),
+                    Statement::ExpressionStatement(s) => match &s.expression {
+                        Expression::FunctionExpression(f) => f.body.as_ref().unwrap(),
+                        Expression::ArrowFunctionExpression(f) => match &f.body { ArrowFunctionBody::FunctionBody(body) => body, _ => unreachable!() },
+                        _ => unreachable!(),
+                    },
+                    _ => unreachable!(),
+                };
+                let (bindings, references) = parser.ast.identifier_counts();
+                target_ast.include_identifiers(bindings, references);
+                Err(body.clone_in(target))
+            }
+        };
+        Some((span, result, false))
+        })();
+        *cache = std::mem::take(&mut parser.summary_cache);
+        result
+    }
 
     /// `UniquePromise` is a way to use the type system to enforce the invariant that only
-    /// a single `ParserImpl`, `Lexer` and `lexer::Source` can exist at any time on a thread.
+    /// a single active `ParserImpl`, `Lexer` and `lexer::Source` can exist on a thread.
     /// This constraint is required to guarantee the soundness of some methods of these types
     /// e.g. `Source::set_position`.
     ///
     /// `ParserImpl::new`, `Lexer::new` and `lexer::Source::new` all require a `UniquePromise`
     /// to be provided to them. `UniquePromise::new` is not visible outside this module, so only
     /// `Parser::parse` can create one, and it only calls `ParserImpl::new` once.
-    /// This enforces the invariant throughout the entire parser.
+    /// The isolated `summarize_function` driver above also creates one while its
+    /// parent is suspended. Only byte spans and independently cloned AST values
+    /// cross the boundary, never source cursor positions. The streaming driver
+    /// similarly suspends its parent during callbacks: events expose only AST
+    /// values and byte offsets, so a callback's nested parser cannot exchange
+    /// private source positions with its parent.
     ///
     /// `UniquePromise` is a zero-sized type and has no runtime cost. It's purely for the type-checker.
     ///
@@ -350,7 +533,7 @@ mod parser_parse {
 
     impl UniquePromise {
         #[inline]
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             Self(())
         }
 
@@ -627,6 +810,22 @@ struct ParserImpl<'a, C: ParserConfig> {
     /// Options
     options: ParseOptions,
 
+    function_body_allocations: Vec<(Span, usize)>,
+    preparsed_functions: Vec<(Span, usize, bool)>,
+    preparsed_syntax_only: usize,
+    preparsed_names: Vec<&'a str>,
+    preparsed_scopes: Vec<oxc_ast::preparse::ScopeSummary<'a>>,
+    function_scratch: Option<Allocator>,
+    summary_cache: preparse::SummaryCache,
+    // Scratch attempts reject unsupported child headers early. A parent that
+    // cannot be summarized must let the outer parser revisit its children.
+    scratch_root: Option<u32>,
+    scratch_nested: bool,
+    statement_regions: Option<&'a StatementRegions>,
+    streaming: Option<&'a streaming::Streaming<'a>>,
+    stable_allocator: &'a Allocator,
+    statement_depth: usize,
+
     pub(crate) lexer: Lexer<'a, C::LexerConfig>,
 
     /// SourceType: JavaScript or TypeScript, Script or Module, jsx support?
@@ -687,9 +886,32 @@ impl<'a, C: ParserConfig> ParserImpl<'a, C> {
         config: C,
         unique: UniquePromise,
     ) -> Self {
+        // Bounded, uninitialized capacity for data-only body packets. Reserving
+        // before filling avoids copying a source-sized table at growth points.
+        // Scratch and ordinary parses retain their allocation-free empty lists.
+        let summary_capacity = if options.preparse_function_body.is_some() && source_text.len() >= 128 * 1024 {
+            (source_text.len() / 128).min(32_768)
+        } else { 0 };
         Self {
             options,
-            lexer: Lexer::new(allocator, source_text, source_type, config.lexer_config(), unique),
+            function_body_allocations: Vec::new(),
+            preparsed_functions: Vec::with_capacity(summary_capacity),
+            preparsed_syntax_only: 0,
+            preparsed_names: Vec::new(),
+            preparsed_scopes: Vec::with_capacity(summary_capacity),
+            function_scratch: None,
+            summary_cache: preparse::SummaryCache::default(),
+            scratch_root: None,
+            scratch_nested: false,
+            statement_regions: None,
+            streaming: None,
+            stable_allocator: allocator,
+            statement_depth: 0,
+            lexer: {
+                let mut lexer = Lexer::new(allocator, source_text, source_type, config.lexer_config(), unique);
+                lexer.trivia_builder.enabled = !options.skip_trivia;
+                lexer
+            },
             source_type,
             source_text,
             errors: vec![],
@@ -785,9 +1007,18 @@ impl<'a, C: ParserConfig> ParserImpl<'a, C> {
             self.lexer.finalize_tokens()
         };
 
-        program.comments = self.lexer.trivia_builder.comments;
+        // Comment indexes and flags are finalized; retain only their live storage.
+        program.comments = cursor::finish_list(self.lexer.trivia_builder.comments, self.ast.allocator());
+        // Scope packets include compact lexical regions emitted after their
+        // child headers. Consumers address both kinds by source-start search.
+        self.preparsed_scopes.sort_unstable_by_key(|packet| packet.span.start);
 
+        let (mut bindings, references) = self.ast.identifier_counts();
+        for packet in &self.preparsed_scopes {
+            bindings = bindings.saturating_add(packet.declarations.len() as u32);
+        }
         ParserReturn {
+            semantic_identifiers: (bindings, references),
             program,
             module_record,
             diagnostics: errors,
@@ -795,6 +1026,11 @@ impl<'a, C: ParserConfig> ParserImpl<'a, C> {
             tokens,
             fatal_error: has_fatal_error,
             is_flow_language,
+            function_body_allocations: self.function_body_allocations,
+            preparsed_functions: self.preparsed_functions,
+            preparsed_syntax_only: self.preparsed_syntax_only,
+            preparsed_names: self.preparsed_names,
+            preparsed_scopes: self.preparsed_scopes,
         }
     }
 
@@ -974,7 +1210,7 @@ impl<'a, C: ParserConfig> ParserImpl<'a, C> {
         if options.allow_return_outside_function || source_type.is_commonjs() {
             ctx = ctx.and_return(true);
         }
-        if source_type.is_commonjs() {
+        if source_type.is_commonjs() || options.allow_new_target {
             ctx = ctx.and_new_target(true);
         }
         ctx

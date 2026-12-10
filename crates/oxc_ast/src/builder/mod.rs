@@ -105,6 +105,14 @@ mod custom;
 pub trait AstBuild<'a>: GetAstBuilder<'a, Builder = Self> + GetAllocator<'a> {
     /// Get [`NodeId`] to assign to an AST node.
     fn node_id(&self) -> NodeId;
+
+    /// Assign a binding identifier ID, optionally counting semantic capacity.
+    #[inline]
+    fn binding_identifier_id(&self) -> NodeId { self.node_id() }
+
+    /// Assign a reference identifier ID, optionally counting semantic capacity.
+    #[inline]
+    fn identifier_reference_id(&self) -> NodeId { self.node_id() }
 }
 
 /// Trait for types which provide access to an [`AstBuild`]er.

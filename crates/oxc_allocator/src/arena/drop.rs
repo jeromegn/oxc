@@ -1,6 +1,6 @@
 //! `Drop` implementation for `Arena`, and `reset` method.
 
-use std::{alloc, ptr::NonNull};
+use std::ptr::NonNull;
 
 use super::{Arena, ChunkFooter, utils::is_pointer_aligned_to};
 
@@ -156,6 +156,6 @@ unsafe fn dealloc_chunk(footer_ptr: NonNull<ChunkFooter>) {
     crate::tracking::start_chunk_operation();
 
     // SAFETY: Each `ChunkFooter`'s `backing_alloc_ptr` and `layout` describe its backing allocation.
-    // `is_fixed_size` is `false`, so backing allocation was made via global allocator.
-    unsafe { alloc::dealloc(backing_alloc_ptr, layout) };
+    // `is_fixed_size` is `false`, so backing allocation was made via `allocate_chunk_hooked`.
+    unsafe { crate::chunk_hooks::deallocate_chunk_hooked(backing_alloc_ptr, layout) };
 }

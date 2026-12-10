@@ -771,6 +771,7 @@ impl<'a, C: Config> ParserImpl<'a, C> {
             func_kind,
             FormalParameterKind::FormalParameter,
             modifiers,
+            true,
         )
     }
 

@@ -46,6 +46,7 @@ mod ast_impl;
 mod ast_kind_impl;
 pub mod builder;
 pub mod precedence;
+pub mod preparse;
 mod static_property_name;
 mod trivia;
 pub use static_property_name::StaticPropertyName;

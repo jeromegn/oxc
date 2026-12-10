@@ -480,6 +480,13 @@ pub static INHERITED_ENUMS: [InheritedEnum; 9] = [
         doc: " Inherited from [`AssignmentTarget`]",
         variants: &[
             EnumVariant {
+                name: "CallExpression",
+                inner_name: "CallExpression",
+                inner_has_lifetime: true,
+                is_boxed: true,
+                discriminant: 5,
+            },
+            EnumVariant {
                 name: "AssignmentTargetIdentifier",
                 inner_name: "IdentifierReference",
                 inner_has_lifetime: true,
@@ -555,6 +562,13 @@ pub static INHERITED_ENUMS: [InheritedEnum; 9] = [
     InheritedEnum {
         doc: " Inherited from [`SimpleAssignmentTarget`]",
         variants: &[
+            EnumVariant {
+                name: "CallExpression",
+                inner_name: "CallExpression",
+                inner_has_lifetime: true,
+                is_boxed: true,
+                discriminant: 5,
+            },
             EnumVariant {
                 name: "AssignmentTargetIdentifier",
                 inner_name: "IdentifierReference",

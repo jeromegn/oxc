@@ -1,4 +1,4 @@
-use oxc_allocator::{ArenaBox, ArenaVec};
+use oxc_allocator::{ArenaBox, ArenaVec, GetAllocator};
 use oxc_ast::ast::*;
 use oxc_span::{GetSpan, Span};
 
@@ -68,7 +68,7 @@ impl<'a, C: Config> ParserImpl<'a, C> {
         decl_parent: VariableDeclarationParent,
         declare: bool,
     ) -> ArenaBox<'a, VariableDeclaration<'a>> {
-        let mut declarations = ArenaVec::new_in(self);
+        let mut declarations = crate::cursor::AstList::new(self.allocator());
         loop {
             let declaration = self.parse_variable_declarator(decl_parent, kind);
             declarations.push(declaration);
@@ -80,7 +80,7 @@ impl<'a, C: Config> ParserImpl<'a, C> {
         if matches!(decl_parent, VariableDeclarationParent::Statement) {
             self.asi();
         }
-        VariableDeclaration::boxed(self.end_span(start), kind, declarations, declare, self)
+        VariableDeclaration::boxed(self.end_span(start), kind, declarations.into_arena(), declare, self)
     }
 
     fn parse_variable_declarator(

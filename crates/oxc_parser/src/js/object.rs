@@ -81,6 +81,7 @@ impl<'a, C: Config> ParserImpl<'a, C> {
                 modifiers.contains_async(),
                 asterisk_token,
                 FunctionKind::ObjectMethod,
+                computed,
             );
             return ObjectProperty::boxed(
                 self.end_span(start),
@@ -194,7 +195,7 @@ impl<'a, C: Config> ParserImpl<'a, C> {
         modifiers: &Modifiers,
     ) -> ArenaBox<'a, ObjectProperty<'a>> {
         let (key, computed) = self.parse_property_name();
-        let function = self.parse_method(false, None, FunctionKind::ObjectMethod);
+        let function = self.parse_method(false, None, FunctionKind::ObjectMethod, computed);
         match kind {
             PropertyKind::Get => self.check_getter(&function),
             PropertyKind::Set => self.check_setter(&function),

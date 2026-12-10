@@ -316,6 +316,14 @@ pub fn check_identifier_reference(ident: &IdentifierReference, ctx: &SemanticBui
     // ClassStaticBlockBody : ClassStaticBlockStatementList
     //   It is a Syntax Error if ContainsArguments of ClassStaticBlockStatementList is true.
 
+    if ident.name == "arguments" && ctx.eval_no_arguments
+        && !ctx.scoping.scope_ancestors(ctx.current_scope_id).any(|id| {
+            let flags = ctx.scoping.scope_flags(id);
+            flags.is_function() && !flags.is_arrow()
+        })
+    {
+        return ctx.error(diagnostics::unexpected_arguments("class field initializer", ident.span));
+    }
     if ident.name == "arguments" && ctx.class_table_builder.current_class_id.is_some() {
         let mut previous_node_address = ctx.ancestry().current_address();
         for node_kind in ctx.ancestry().ancestor_kinds() {
@@ -349,7 +357,8 @@ pub fn check_private_identifier_outside_class(
     ident: &PrivateIdentifier,
     ctx: &SemanticBuilder<'_>,
 ) {
-    if ctx.class_table_builder.current_class_id.is_none() {
+    if ctx.class_table_builder.current_class_id.is_none()
+        && !ctx.eval_private_names.contains(&ident.name.as_str()) {
         ctx.error(diagnostics::private_not_in_class(&ident.name, ident.span));
     }
 }
@@ -362,7 +371,8 @@ fn check_private_identifier(ctx: &SemanticBuilder<'_>) {
             if !reference.element_ids.is_empty() {
                 continue;
             }
-            if !ctx.class_table_builder.classes.ancestors(class_id).skip(1).any(|class_id| {
+            if !ctx.eval_private_names.contains(&reference.name.as_str())
+                && !ctx.class_table_builder.classes.ancestors(class_id).skip(1).any(|class_id| {
                 ctx.class_table_builder.classes.has_private_definition(class_id, reference.name)
             }) {
                 let names = available_names.get_or_insert_with(|| {
@@ -1088,6 +1098,11 @@ pub fn check_super(sup: &Super, ctx: &SemanticBuilder<'_>) {
         }
 
         let scope_flags = ctx.scoping.scope_flags(scope_id);
+        if scope_id == ctx.scoping.root_scope_id()
+            && if super_call_span.is_some() { ctx.eval_super_call } else { ctx.eval_super_property }
+        {
+            return;
+        }
 
         // `super.foo` is legal in static blocks, `super()` is not.
         // > ClassStaticBlockBody : ClassStaticBlockStatementList

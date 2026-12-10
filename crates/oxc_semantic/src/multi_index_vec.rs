@@ -134,6 +134,25 @@ macro_rules! multi_index_vec {
                 self.len == 0
             }
 
+            /// Bytes owned by the backing allocation, including alignment padding.
+            $vis fn capacity_bytes(&self) -> usize {
+                Self::compute_layout(self.cap as usize).map_or(0, |layout| layout.size())
+            }
+
+            /// Drop initialized elements while retaining the allocation.
+            $vis fn clear(&mut self) {
+                let len = self.len as usize;
+                self.len = 0;
+                $(
+                    if ::core::mem::needs_drop::<$fty>() {
+                        for i in 0..len {
+                            // SAFETY: Only initialized elements below the old length are dropped.
+                            unsafe { ::core::ptr::drop_in_place(self.$fname.as_ptr().add(i)); }
+                        }
+                    }
+                )*
+            }
+
             /// Reserve capacity for at least `additional` more elements.
             $vis fn reserve(&mut self, additional: usize) {
                 let required = (self.len as usize).checked_add(additional).expect("capacity overflow");

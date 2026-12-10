@@ -196,6 +196,15 @@ impl<'a> Source<'a> {
         self.ptr = self.end;
     }
 
+    /// Byte-based seek for the isolated function scratch driver. Unlike a
+    /// SourcePosition this cannot carry a pointer from a different Source.
+    pub(super) fn seek_offset(&mut self, offset: u32) {
+        let offset = offset as usize;
+        assert!(self.whole().is_char_boundary(offset));
+        // SAFETY: is_char_boundary also checks offset <= source length.
+        self.ptr = unsafe { self.start.add(offset) };
+    }
+
     /// Advance `Source`'s cursor by one byte if it is equal to the given ASCII value.
     ///
     /// # SAFETY

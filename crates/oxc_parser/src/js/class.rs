@@ -63,6 +63,7 @@ impl<'a, C: Config> ParserImpl<'a, C> {
         modifiers: &Modifiers,
         decorators: ArenaVec<'a, Decorator<'a>>,
     ) -> ArenaBox<'a, Class<'a>> {
+        if self.scratch_root.is_some() { return self.unexpected(); }
         self.bump_any(); // advance `class`
 
         // Move span start to decorator position if this is a class expression.
@@ -512,6 +513,7 @@ impl<'a, C: Config> ParserImpl<'a, C> {
             modifiers.contains(ModifierKind::Async),
             None,
             FunctionKind::ClassMethod,
+            computed,
         );
         let method_definition = MethodDefinition::boxed(
             self.end_span(start),
@@ -581,6 +583,7 @@ impl<'a, C: Config> ParserImpl<'a, C> {
             modifiers.contains(ModifierKind::Async),
             None,
             FunctionKind::Constructor,
+            false,
         );
         let method_definition = MethodDefinition::boxed(
             self.end_span(start),
@@ -727,6 +730,7 @@ impl<'a, C: Config> ParserImpl<'a, C> {
             modifiers.contains(ModifierKind::Async),
             generator,
             FunctionKind::ClassMethod,
+            computed,
         );
         let method_definition = MethodDefinition::boxed(
             self.end_span(start),

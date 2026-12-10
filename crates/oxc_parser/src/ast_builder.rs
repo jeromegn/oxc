@@ -13,15 +13,42 @@ use oxc_syntax::node::NodeId;
 pub struct ParserAstBuilder<'a> {
     allocator: &'a Allocator,
     next_node_id: Cell<usize>,
+    bindings: Cell<u32>,
+    references: Cell<u32>,
 }
 
 impl<'a> ParserAstBuilder<'a> {
     pub fn new(allocator: &'a Allocator) -> Self {
-        Self { allocator, next_node_id: Cell::new(1) }
+        Self { allocator, next_node_id: Cell::new(1), bindings: Cell::new(0), references: Cell::new(0) }
+    }
+
+    pub(crate) fn set_allocator(&mut self, allocator: &'a Allocator) {
+        self.allocator = allocator;
+    }
+
+    pub fn identifier_counts(&self) -> (u32, u32) {
+        (self.bindings.get(), self.references.get())
+    }
+
+    pub fn include_identifiers(&self, bindings: u32, references: u32) {
+        self.bindings.set(self.bindings.get().saturating_add(bindings));
+        self.references.set(self.references.get().saturating_add(references));
     }
 }
 
 impl<'a> AstBuild<'a> for ParserAstBuilder<'a> {
+    #[inline]
+    fn binding_identifier_id(&self) -> NodeId {
+        self.bindings.set(self.bindings.get().saturating_add(1));
+        self.node_id()
+    }
+
+    #[inline]
+    fn identifier_reference_id(&self) -> NodeId {
+        self.references.set(self.references.get().saturating_add(1));
+        self.node_id()
+    }
+
     #[inline]
     fn node_id(&self) -> NodeId {
         let index = self.next_node_id.get();

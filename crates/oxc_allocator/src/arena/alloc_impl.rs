@@ -11,7 +11,7 @@ use allocator_api2::alloc::{AllocError, Allocator};
 use oxc_data_structures::assert_unchecked;
 
 use super::{
-    Arena, CHUNK_FOOTER_SIZE, DEFAULT_CHUNK_SIZE_WITHOUT_FOOTER, EMPTY_ARENA_DATA_PTR,
+    Arena, DEFAULT_CHUNK_SIZE_WITHOUT_FOOTER, EMPTY_ARENA_DATA_PTR,
     bumpalo_alloc::{Alloc as BumpaloAlloc, AllocErr},
     utils::{
         is_pointer_aligned_to, layout_from_size_align, oom, round_down_to, round_mut_ptr_down_to,
@@ -388,9 +388,12 @@ impl<const MIN_ALIGN: usize> Arena<MIN_ALIGN> {
         let mut size = match current_footer_ptr {
             // Double the size of the current chunk, but not less than `min_new_chunk_size`
             Some(footer_ptr) => {
-                // SAFETY: `footer_ptr` always points to a valid `ChunkFooter`
-                let footer = unsafe { footer_ptr.as_ref() };
-                let current_size_without_footer = footer.layout.size() - CHUNK_FOOTER_SIZE;
+                // Use the logical chunk size, excluding alignment padding and spare
+                // capacity of a recycled backing buffer.
+                // SAFETY: both pointers delimit this arena's current chunk.
+                let current_size_without_footer = unsafe {
+                    footer_ptr.cast::<u8>().offset_from_unsigned(self.start_ptr.get())
+                };
                 // `current_size_without_footer * 2` cannot overflow because `Layout::size()` is always `<= isize::MAX`
                 max(current_size_without_footer * 2, min_new_chunk_size)
             }

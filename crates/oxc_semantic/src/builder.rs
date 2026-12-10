@@ -105,6 +105,8 @@ pub struct SemanticBuilder<'a> {
     #[cfg(feature = "jsdoc")]
     jsdoc: JSDocBuilder<'a>,
     stats: Option<Stats>,
+    preparsed_scopes: &'a [oxc_ast::preparse::ScopeSummary<'a>],
+    streamed_statements: Option<(Option<u32>, oxc_ast::preparse::Statements<'a>)>,
     excess_capacity: f64,
 
     /// Should enum member values be evaluated?
@@ -120,6 +122,12 @@ pub struct SemanticBuilder<'a> {
     #[cfg(not(feature = "cfg"))]
     #[expect(unused)]
     pub(crate) cfg: (),
+
+    pub(crate) inherited_strict: bool,
+    pub(crate) eval_super_property: bool,
+    pub(crate) eval_super_call: bool,
+    pub(crate) eval_no_arguments: bool,
+    pub(crate) eval_private_names: &'a [&'a str],
 
     pub(crate) class_table_builder: ClassTableBuilder<'a>,
 
@@ -164,6 +172,8 @@ impl<'a> SemanticBuilder<'a> {
             #[cfg(feature = "jsdoc")]
             jsdoc: JSDocBuilder::default(),
             stats: None,
+            preparsed_scopes: &[],
+            streamed_statements: None,
             excess_capacity: 0.0,
             enum_eval: false,
             check_syntax_error: false,
@@ -171,10 +181,57 @@ impl<'a> SemanticBuilder<'a> {
             cfg: None,
             #[cfg(not(feature = "cfg"))]
             cfg: (),
+            inherited_strict: false,
+            eval_super_property: false,
+            eval_super_call: false,
+            eval_no_arguments: false,
+            eval_private_names: &[],
             class_table_builder: ClassTableBuilder::new(),
             #[cfg(feature = "cfg")]
             ast_node_records: Vec::new(),
         }
+    }
+
+    /// Consume validated scope packets instead of walking omitted bodies.
+    /// Packets must be sorted by body start and belong to this AST session.
+    #[must_use]
+    pub fn with_preparsed_scopes(mut self, scopes: &'a [oxc_ast::preparse::ScopeSummary<'a>]) -> Self {
+        self.preparsed_scopes = scopes;
+        self
+    }
+
+    /// Visit a borrowed statement list in place of an empty program/body header.
+    /// The header supplies source, directives, parameters and enclosing context;
+    /// all AST borrows have the same lifetime as an ordinary `build` call.
+    /// `None` selects the program; `Some(start)` selects a function body span.
+    /// This is a fragment analysis, not whole-list early-error validation.
+    /// Explicit capacity stats override the small, growing fragment defaults.
+    pub fn with_streamed_statements(mut self, body: Option<u32>, statements: &'a [Statement<'a>]) -> Self {
+        self.streamed_statements = Some((body, oxc_ast::preparse::Statements::Slice(statements)));
+        self.stats.get_or_insert(Stats::new(0, 16, 32, 64));
+        self
+    }
+
+    /// Analyze a sparse fragment while its validated closed statements use
+    /// their existing facts. References must belong to this AST session.
+    pub fn with_streamed_statement_refs(mut self, body: Option<u32>, statements: &'a [&'a Statement<'a>]) -> Self {
+        self.streamed_statements = Some((body, oxc_ast::preparse::Statements::Refs(statements)));
+        self.stats.get_or_insert(Stats::new(0, 16, 32, 64));
+        self
+    }
+
+    /// Configure the enclosing context of classic script or direct eval code.
+    /// Private names are borrowed for this build only. Ordinary functions reset
+    /// super/arguments context; arrows inherit it.
+    #[must_use]
+    pub fn with_eval_context(mut self, strict: bool, super_property: bool,
+        super_call: bool, no_arguments: bool, private_names: &'a [&'a str]) -> Self {
+        self.inherited_strict = strict;
+        self.eval_super_property = super_property;
+        self.eval_super_call = super_call;
+        self.eval_no_arguments = no_arguments;
+        self.eval_private_names = private_names;
+        self
     }
 
     /// Create a builder configured for the **compiler pipeline** (the
@@ -210,6 +267,15 @@ impl<'a> SemanticBuilder<'a> {
             .with_cfg(true)
             .with_class_table(true)
             .with_check_syntax_error(true)
+    }
+
+    /// Reuse cleared compiler tables. The caller owns the capacity policy.
+    #[must_use]
+    pub fn with_reusable_scoping(mut self, scoping: Scoping) -> Self {
+        assert!(scoping.symbols_is_empty() && scoping.scopes_len() == 0);
+        self.current_scope_id = scoping.root_scope_id();
+        self.scoping = scoping;
+        self
     }
 
     /// Enable/disable additional syntax checks.
@@ -329,6 +395,15 @@ impl<'a> SemanticBuilder<'a> {
         // If user did not provide existing `Stats`, calculate them by visiting AST.
         #[cfg_attr(not(debug_assertions), expect(unused_variables))]
         let (stats, check_stats) = if let Some(stats) = self.stats {
+            (stats, None)
+        } else if !self.preparsed_scopes.is_empty() {
+            let mut stats = Stats::count(program);
+            for packet in self.preparsed_scopes {
+                stats.symbols += packet.declarations.len() as u32;
+                stats.references += packet.references.len() as u32;
+            }
+            // Header aliases can merge with packet declarations. These are
+            // capacities, not exact AST counts, so do not assert equality.
             (stats, None)
         } else {
             let stats = Stats::count(program);
@@ -981,7 +1056,7 @@ impl<'a> Visit<'a> for SemanticBuilder<'a> {
         // Inline the specific logic for `Program` here instead.
         // This simplifies logic in `enter_scope`, as it doesn't have to handle the special case.
         let mut flags = ScopeFlags::Top;
-        if self.source_type.is_strict() || program.has_use_strict_directive() {
+        if self.inherited_strict || self.source_type.is_strict() || program.has_use_strict_directive() {
             flags |= ScopeFlags::StrictMode;
         }
         self.current_scope_id =
@@ -998,7 +1073,10 @@ impl<'a> Visit<'a> for SemanticBuilder<'a> {
             self.visit_directive(directive);
         }
 
-        self.visit_statements(&program.body);
+        if let Some((None, statements)) = self.streamed_statements {
+            debug_assert!(program.body.is_empty());
+            for statement in statements { self.visit_statement(statement); }
+        } else { self.visit_statements(&program.body); }
 
         /* cfg */
         control_flow!(self, |cfg| cfg.release_error_harness(error_harness));
@@ -1087,6 +1165,12 @@ impl<'a> Visit<'a> for SemanticBuilder<'a> {
 
         let parent_scope_id = self.current_scope_id;
         self.enter_scope(ScopeFlags::empty(), &it.scope_id);
+        if let Ok(index) = self.preparsed_scopes.binary_search_by_key(&it.span.start, |s| s.span.start) {
+            self.scoping.reserve_bindings(self.current_scope_id, self.preparsed_scopes[index].declarations.len());
+            for &(span, name, flags) in &self.preparsed_scopes[index].declarations {
+                self.declare_symbol(span, name, flags, SymbolFlags::empty());
+            }
+        }
 
         // Move all bindings from catch clause param scope to catch clause body scope
         // to make it easier to resolve references and check redeclare errors
@@ -2096,6 +2180,45 @@ impl<'a> Visit<'a> for SemanticBuilder<'a> {
         self.leave_node(kind);
     }
 
+    fn visit_function_body(&mut self, body: &FunctionBody<'a>) {
+        if let Some((Some(start), statements)) = self.streamed_statements
+            && start == body.span.start
+        {
+            debug_assert!(body.statements.is_empty());
+            let kind = AstKind::FunctionBody(self.alloc(body));
+            self.enter_node(kind);
+            self.visit_directives(&body.directives);
+            for statement in statements { self.visit_statement(statement); }
+            self.leave_node(kind);
+            return;
+        }
+        if let Ok(index) = self.preparsed_scopes.binary_search_by_key(&body.span.start, |s| s.span.start) {
+            let packet = &self.preparsed_scopes[index];
+            self.scoping.reserve_bindings(self.current_scope_id, packet.declarations.len());
+            for &(span, name, flags) in &packet.declarations {
+                // Internal conflicts were checked before eviction. Parameter
+                // aliases still merge with the header's symbols here.
+                self.declare_symbol(span, name, flags, SymbolFlags::empty());
+            }
+            for (id, flags) in &packet.references {
+                // `arguments` has enclosing-context early errors (class field,
+                // static block and eval) which standalone subtree validation
+                // cannot certify. Recreate only its ancestry/checker visit;
+                // ordinary packet references need no semantic node work.
+                let contextual = self.check_syntax_error && id.name == "arguments";
+                let kind = AstKind::IdentifierReference(id);
+                if contextual { self.enter_node(kind); }
+                let reference = Reference::new(self.node_store.current_node_id, self.current_scope_id, *flags);
+                id.reference_id.set(Some(self.declare_reference(id.name, reference)));
+                if contextual { self.leave_node(kind); }
+            }
+            // Only explicit child headers remain in a summarized parent.
+            oxc_ast_visit::walk::walk_function_body(self, body);
+        } else {
+            oxc_ast_visit::walk::walk_function_body(self, body);
+        }
+    }
+
     fn visit_function(&mut self, func: &Function<'a>, flags: ScopeFlags) {
         /* cfg */
         // We add a new basic block to the cfg before entering the node
@@ -2381,6 +2504,23 @@ impl<'a> Visit<'a> for SemanticBuilder<'a> {
         }
 
         match it {
+            SimpleAssignmentTarget::CallExpression(it) => {
+                // Annex B permits a call target only in ordinary assignment,
+                // update, or for-in/of, never in a pattern or logical assignment.
+                let pattern = std::iter::once(self.ancestry().current_kind())
+                    .chain(self.ancestry().ancestor_kinds()).find_map(|kind| match kind {
+                    AstKind::ArrayAssignmentTarget(_) | AstKind::ObjectAssignmentTarget(_) => Some(true),
+                    AstKind::AssignmentExpression(expr) => Some(expr.operator.is_logical()),
+                    AstKind::UpdateExpression(_)
+                    | AstKind::ForInStatement(_) | AstKind::ForOfStatement(_) => Some(false),
+                    _ => None,
+                }).unwrap_or(false);
+                if self.check_syntax_error && (self.strict_mode() || pattern) {
+                    self.error(oxc_diagnostics::OxcDiagnostic::error("Invalid call assignment target").with_label(it.span));
+                }
+                self.current_reference_flags = ReferenceFlags::Read;
+                self.visit_call_expression(it);
+            }
             SimpleAssignmentTarget::AssignmentTargetIdentifier(it) => {
                 self.visit_identifier_reference(it);
             }

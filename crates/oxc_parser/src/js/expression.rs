@@ -21,6 +21,7 @@ use super::{
 };
 use crate::{
     Context, ParserConfig as Config, ParserImpl, diagnostics,
+    cursor::AstList,
     lexer::{Kind, parse_big_int, parse_float, parse_int},
     modifiers::Modifiers,
 };
@@ -340,7 +341,7 @@ impl<'a, C: Config> ParserImpl<'a, C> {
             if p.at(Kind::RParen) || p.has_fatal_error() {
                 return (Some(first), None);
             }
-            let mut expressions = ArenaVec::with_capacity_in(2, p);
+            let mut expressions = AstList::new(p.allocator());
             expressions.push(first);
             let comma_start = p.parse_delimited_list_rest(
                 &mut expressions,
@@ -349,6 +350,7 @@ impl<'a, C: Config> ParserImpl<'a, C> {
                 opening_span,
                 Self::parse_assignment_expression_or_higher,
             );
+            let mut expressions = expressions.into_arena();
             let expression = if expressions.len() == 1 {
                 expressions.remove(0)
             } else {
@@ -629,8 +631,8 @@ impl<'a, C: Config> ParserImpl<'a, C> {
                 (quasis, ArenaVec::new_in(self))
             }
             Kind::TemplateHead => {
-                let mut expressions = ArenaVec::with_capacity_in(1, self);
-                let mut quasis = ArenaVec::with_capacity_in(2, self);
+                let mut expressions = AstList::new(self.allocator());
+                let mut quasis = AstList::new(self.allocator());
 
                 quasis.push(self.parse_template_element(tagged));
                 // TemplateHead Expression[+In, ?Yield, ?Await]
@@ -657,7 +659,7 @@ impl<'a, C: Config> ParserImpl<'a, C> {
                     }
                 }
 
-                (quasis, expressions)
+                (quasis.into_arena(), expressions.into_arena())
             }
             _ => unreachable!("parse_template_literal"),
         };
@@ -1877,13 +1879,13 @@ impl<'a, C: Config> ParserImpl<'a, C> {
         start: u32,
         first_expression: Expression<'a>,
     ) -> Expression<'a> {
-        let mut expressions = ArenaVec::with_capacity_in(2, self);
+        let mut expressions = AstList::new(self.allocator());
         expressions.push(first_expression);
         while self.eat(Kind::Comma) {
             let expression = self.parse_assignment_expression_or_higher();
             expressions.push(expression);
         }
-        Expression::new_sequence_expression(self.end_span(start), expressions, self)
+        Expression::new_sequence_expression(self.end_span(start), expressions.into_arena(), self)
     }
 
     /// Check if the current `await` token is unambiguously an await expression.

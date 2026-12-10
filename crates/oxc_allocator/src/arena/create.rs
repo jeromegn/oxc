@@ -1,7 +1,7 @@
 //! Methods to create an `Arena`.
 
 use std::{
-    alloc::{self, Layout},
+    alloc::Layout,
     cell::Cell,
     cmp::max,
     ptr::NonNull,
@@ -415,10 +415,9 @@ impl<const MIN_ALIGN: usize> Arena<MIN_ALIGN> {
         #[cfg(all(feature = "track_allocations", not(feature = "disable_track_allocations")))]
         crate::tracking::start_chunk_operation();
 
-        // Allocate memory for the chunk.
-        // SAFETY: `layout` has non-zero size.
-        let start_ptr = unsafe { alloc::alloc(layout) };
-        let start_ptr = NonNull::new(start_ptr)?;
+        // Allocate memory for the chunk (`layout` has non-zero size).
+        let (start_ptr, backing_alloc_ptr, backing_layout) =
+            crate::chunk_hooks::allocate_chunk_hooked(layout)?;
 
         // The `ChunkFooter` is at the end of the chunk.
         // SAFETY: We allocated `new_size_without_footer + CHUNK_FOOTER_SIZE` bytes, starting at `start_ptr`,
@@ -436,8 +435,8 @@ impl<const MIN_ALIGN: usize> Arena<MIN_ALIGN> {
         // and `footer_ptr` is aligned for `ChunkFooter`
         unsafe {
             footer_ptr.write(ChunkFooter {
-                backing_alloc_ptr: start_ptr,
-                layout,
+                backing_alloc_ptr,
+                layout: backing_layout,
                 previous_chunk_footer_ptr: Cell::new(previous_chunk_footer_ptr),
                 cursor_ptr: Cell::new(cursor_ptr),
                 is_fixed_size: false,

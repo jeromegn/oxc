@@ -1,6 +1,6 @@
 //! Code related to navigating `Token`s from the lexer
 
-use oxc_allocator::{ArenaBox, ArenaVec};
+use oxc_allocator::{Allocator, ArenaBox, ArenaVec, GetAllocator};
 use oxc_ast::ast::{BindingRestElement, RegExpFlags};
 use oxc_span::{GetSpan, Span};
 use oxc_str::JSStr;
@@ -12,11 +12,77 @@ use crate::{
     lexer::{Kind, LexerCheckpoint, Token, cold_branch},
 };
 
+// Parser lists own their movable scratch until their final length is known.
+// Four entries stay inline; larger buffers are freed after one exact-size copy
+// into the AST arena, rather than retaining each geometric growth allocation.
+pub(crate) struct AstList<'a, T: 'a> {
+    allocator: &'a Allocator,
+    items: smallvec::SmallVec<[T; 4]>,
+}
+
+impl<'a, T: 'a> AstList<'a, T> {
+    pub(crate) fn new(allocator: &'a Allocator) -> Self {
+        Self { allocator, items: smallvec::SmallVec::new() }
+    }
+
+    pub(crate) fn push(&mut self, value: T) {
+        self.items.push(value);
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub(crate) fn into_arena(self) -> ArenaVec<'a, T> {
+        finish_list(self.items, self.allocator)
+    }
+}
+
+/// Move a contiguous parser scratch buffer into exact-size arena storage.
+pub(crate) fn finish_list<'a, T: 'a>(
+    mut items: smallvec::SmallVec<[T; 4]>,
+    allocator: &'a Allocator,
+) -> ArenaVec<'a, T> {
+    let len = items.len();
+    let mut result = ArenaVec::with_capacity_in(len, &allocator);
+    // SAFETY: `items` has `len` initialized elements, and `result` has space for
+    // all of them in a distinct, correctly aligned arena allocation. Move the
+    // elements in bulk, then clear the source length so only its backing buffer
+    // is released. No user code or fallible operation occurs during the move.
+    // ArenaVec's constructor statically rejects types requiring Drop.
+    unsafe {
+        std::ptr::copy_nonoverlapping(items.as_ptr(), result.as_mut_ptr(), len);
+        items.set_len(0);
+        result.set_len(len);
+    }
+    result
+}
+
+pub(crate) trait ListPush<T> {
+    fn push_item(&mut self, value: T);
+}
+
+impl<T> ListPush<T> for ArenaVec<'_, T> {
+    fn push_item(&mut self, value: T) {
+        self.push(value);
+    }
+}
+
+impl<T> ListPush<T> for AstList<'_, T> {
+    fn push_item(&mut self, value: T) {
+        AstList::push(self, value);
+    }
+}
+
 pub struct ParserCheckpoint<'a> {
     lexer: LexerCheckpoint<'a>,
     cur_token: Token,
     prev_token_end: u32,
     errors_pos: usize,
+    preparsed_functions_len: usize,
+    preparsed_syntax_only: usize,
+    preparsed_names_len: usize,
+    preparsed_scopes_len: usize,
     fatal_error: Option<FatalError<'a>>,
 }
 
@@ -318,6 +384,10 @@ impl<'a, C: Config> ParserImpl<'a, C> {
             cur_token: self.token,
             prev_token_end: self.prev_token_end,
             errors_pos: self.errors.len(),
+            preparsed_functions_len: self.preparsed_functions.len(),
+            preparsed_syntax_only: self.preparsed_syntax_only,
+            preparsed_names_len: self.preparsed_names.len(),
+            preparsed_scopes_len: self.preparsed_scopes.len(),
             fatal_error: self.fatal_error.take(),
         }
     }
@@ -328,18 +398,27 @@ impl<'a, C: Config> ParserImpl<'a, C> {
             cur_token: self.token,
             prev_token_end: self.prev_token_end,
             errors_pos: self.errors.len(),
+            preparsed_functions_len: self.preparsed_functions.len(),
+            preparsed_syntax_only: self.preparsed_syntax_only,
+            preparsed_names_len: self.preparsed_names.len(),
+            preparsed_scopes_len: self.preparsed_scopes.len(),
             fatal_error: self.fatal_error.take(),
         }
     }
 
     pub(crate) fn rewind(&mut self, checkpoint: ParserCheckpoint<'a>) {
-        let ParserCheckpoint { lexer, cur_token, prev_token_end, errors_pos, fatal_error } =
+        let ParserCheckpoint { lexer, cur_token, prev_token_end, errors_pos, preparsed_functions_len, preparsed_syntax_only, preparsed_names_len, preparsed_scopes_len, fatal_error } =
             checkpoint;
 
+        if let Some(stream) = self.streaming { stream.rewind(cur_token.start()); }
         self.lexer.rewind(lexer);
         self.token = cur_token;
         self.prev_token_end = prev_token_end;
         self.errors.truncate(errors_pos);
+        self.preparsed_functions.truncate(preparsed_functions_len);
+        self.preparsed_syntax_only = preparsed_syntax_only;
+        self.preparsed_names.truncate(preparsed_names_len);
+        self.preparsed_scopes.truncate(preparsed_scopes_len);
         self.fatal_error = fatal_error;
     }
 
@@ -400,10 +479,13 @@ impl<'a, C: Config> ParserImpl<'a, C> {
     {
         let opening_span = self.cur_token().span();
         self.expect(open);
-        let mut list = ArenaVec::new_in(self);
-        self.parse_normal_list_into(&mut list, close, f);
+        let mut list = AstList::new(self.allocator());
+        let mut f = f;
+        while !self.at(close) && !self.has_fatal_error() {
+            list.push(f(self));
+        }
         self.expect_closing(close, opening_span);
-        list
+        list.into_arena()
     }
 
     #[expect(clippy::inline_always)]
@@ -436,17 +518,17 @@ impl<'a, C: Config> ParserImpl<'a, C> {
     {
         let opening_span = self.cur_token().span();
         self.expect(open);
-        let mut list = ArenaVec::new_in(self);
+        let mut list = AstList::new(self.allocator());
         self.parse_normal_list_breakable_into(&mut list, close, f);
         self.expect_closing(close, opening_span);
-        list
+        list.into_arena()
     }
 
     #[expect(clippy::inline_always)]
     #[inline(always)]
     fn parse_normal_list_breakable_into<F, T>(
         &mut self,
-        list: &mut ArenaVec<'a, T>,
+        list: &mut AstList<'a, T>,
         close: Kind,
         parse_element: F,
     ) where
@@ -483,16 +565,16 @@ impl<'a, C: Config> ParserImpl<'a, C> {
             list.push(first);
             return (list, None);
         }
-        let mut list = ArenaVec::with_capacity_in(2, self);
+        let mut list = AstList::new(self.allocator());
         list.push(first);
-        let trailing_separator = self.parse_delimited_list_rest(
+        let trailing_separator = self.parse_delimited_list_rest_impl(
             &mut list,
             close,
             separator,
             opening_span,
             parse_element,
         );
-        (list, trailing_separator)
+        (list.into_arena(), trailing_separator)
     }
 
     #[expect(clippy::inline_always)]
@@ -518,7 +600,21 @@ impl<'a, C: Config> ParserImpl<'a, C> {
 
     pub(crate) fn parse_delimited_list_rest<F, T>(
         &mut self,
-        list: &mut ArenaVec<'a, T>,
+        list: &mut impl ListPush<T>,
+        close: Kind,
+        separator: Kind,
+        opening_span: Span,
+        parse_element: F,
+    ) -> Option<u32>
+    where
+        F: FnMut(&mut Self) -> T,
+    {
+        self.parse_delimited_list_rest_impl(list, close, separator, opening_span, parse_element)
+    }
+
+    fn parse_delimited_list_rest_impl<F, T>(
+        &mut self,
+        list: &mut impl ListPush<T>,
         close: Kind,
         separator: Kind,
         opening_span: Span,
@@ -552,7 +648,7 @@ impl<'a, C: Config> ParserImpl<'a, C> {
                 return None;
             }
             let element = parse_element(self);
-            list.push(element);
+            list.push_item(element);
         }
     }
 
@@ -569,7 +665,7 @@ impl<'a, C: Config> ParserImpl<'a, C> {
         R: Fn(&mut Self) -> ArenaBox<'a, BindingRestElement<'a>>,
         D: Fn(Span) -> ParserDiagnostic<'a>,
     {
-        let mut list = ArenaVec::new_in(self);
+        let mut list = AstList::new(self.allocator());
         let rest = self.parse_delimited_list_with_rest_into(
             &mut list,
             close,
@@ -578,14 +674,14 @@ impl<'a, C: Config> ParserImpl<'a, C> {
             parse_rest,
             rest_last_diagnostic,
         );
-        (list, rest)
+        (list.into_arena(), rest)
     }
 
     #[expect(clippy::inline_always)]
     #[inline(always)]
     fn parse_delimited_list_with_rest_into<E, A, R, D>(
         &mut self,
-        list: &mut ArenaVec<'a, A>,
+        list: &mut AstList<'a, A>,
         close: Kind,
         opening_span: Span,
         parse_element: E,

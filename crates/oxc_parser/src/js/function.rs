@@ -1,4 +1,4 @@
-use oxc_allocator::{ArenaBox, ArenaVec};
+use oxc_allocator::{ArenaBox, ArenaVec, GetAllocator};
 use oxc_ast::ast::*;
 use oxc_span::{GetSpan, Span};
 
@@ -29,6 +29,7 @@ impl<'a, C: Config> ParserImpl<'a, C> {
     }
 
     pub(crate) fn parse_function_body(&mut self) -> ArenaBox<'a, FunctionBody<'a>> {
+        let allocated = self.options.measure_function_bodies.then(|| self.allocator().used_bytes());
         let start = self.cur_start();
         let opening_span = self.cur_token().span();
         self.expect(Kind::LCurly);
@@ -39,7 +40,57 @@ impl<'a, C: Config> ParserImpl<'a, C> {
         });
 
         self.expect_closing(Kind::RCurly, opening_span);
-        FunctionBody::boxed(self.end_span(start), directives, statements, self)
+        let body = FunctionBody::boxed(self.end_span(start), directives, statements, self);
+        if let Some(allocated) = allocated {
+            self.function_body_allocations.push((body.span, self.allocator().used_bytes() - allocated));
+        }
+        body
+    }
+
+    /// Closed, capture-free subset using the normal lexer. No directives,
+    /// bindings, identifiers, regexps, escapes, or strict-sensitive numerals.
+    /// Everything else uses the complete grammar and semantic checker.
+    fn preparse_literal_function_body(&mut self, function_start: u32) -> Option<(ArenaBox<'a, FunctionBody<'a>>, usize)> {
+        let nodes = self.lookahead(|p| {
+            if !p.eat(Kind::LCurly) || !p.at(Kind::Return)
+                || &p.source_text[p.cur_token().start() as usize..p.cur_token().end() as usize] != "return" {
+                return None;
+            }
+            p.bump_any();
+            let nodes = if p.at(Kind::Semicolon) || p.at(Kind::RCurly) { 3 } else {
+                if p.cur_token().is_on_new_line() { return None; }
+                let token = p.cur_token();
+                let text = &p.source_text[token.start() as usize..token.end() as usize];
+                let literal = match p.cur_kind() {
+                    Kind::True => text == "true",
+                    Kind::False => text == "false",
+                    Kind::Null => text == "null",
+                    Kind::Decimal => !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
+                        && (text == "0" || !text.starts_with('0')),
+                    Kind::Str => text.len() >= 2 && matches!(text.as_bytes()[0], b'\'' | b'"')
+                        && text.as_bytes().first() == text.as_bytes().last() && !text.contains('\\'),
+                    _ => false,
+                };
+                if !literal { return None; }
+                p.bump_any();
+                4
+            };
+            p.eat(Kind::Semicolon);
+            (p.at(Kind::RCurly) && p.cur_token().end() - function_start <= 32 * 1024).then_some(nodes)
+        })?;
+        let allocated = self.options.measure_function_bodies.then(|| self.allocator().used_bytes());
+        let start = self.cur_start();
+        let opening_span = self.cur_token().span();
+        self.bump_any(); // {
+        self.bump_any(); // return
+        if nodes == 4 { self.bump_any(); } // literal
+        self.eat(Kind::Semicolon);
+        self.expect_closing(Kind::RCurly, opening_span);
+        let body = FunctionBody::boxed(self.end_span(start), ArenaVec::new_in(self), ArenaVec::new_in(self), self);
+        if let Some(allocated) = allocated {
+            self.function_body_allocations.push((body.span, self.allocator().used_bytes() - allocated));
+        }
+        Some((body, nodes))
     }
 
     pub(crate) fn parse_formal_parameters(
@@ -72,16 +123,16 @@ impl<'a, C: Config> ParserImpl<'a, C> {
         func_kind: FunctionKind,
         opening_span: Span,
     ) -> (ArenaVec<'a, FormalParameter<'a>>, Option<ArenaBox<'a, FormalParameterRest<'a>>>) {
-        let mut list = ArenaVec::new_in(self);
+        let mut list = crate::cursor::AstList::new(self.allocator());
         let rest = self.parse_formal_parameters_list_into(&mut list, func_kind, opening_span);
-        (list, rest)
+        (list.into_arena(), rest)
     }
 
     #[expect(clippy::inline_always)]
     #[inline(always)]
     fn parse_formal_parameters_list_into(
         &mut self,
-        list: &mut ArenaVec<'a, FormalParameter<'a>>,
+        list: &mut crate::cursor::AstList<'a, FormalParameter<'a>>,
         func_kind: FunctionKind,
         opening_span: Span,
     ) -> Option<ArenaBox<'a, FormalParameterRest<'a>>> {
@@ -275,7 +326,13 @@ impl<'a, C: Config> ParserImpl<'a, C> {
         func_kind: FunctionKind,
         param_kind: FormalParameterKind,
         modifiers: &Modifiers,
+        preparse_body: bool,
     ) -> ArenaBox<'a, Function<'a>> {
+        self.scratch_nested |= self.scratch_root.is_some();
+        if self.scratch_root.is_some() && (r#async || generator.is_some()
+            || !matches!(func_kind, FunctionKind::Declaration | FunctionKind::Expression)) {
+            return self.unexpected();
+        }
         let ctx = self.ctx;
         // `new.target` is allowed in a function's parameters and body (but not arrow
         // functions, which are parsed via `parse_function_body` directly).
@@ -287,9 +344,25 @@ impl<'a, C: Config> ParserImpl<'a, C> {
             .and_new_target(true);
         let type_parameters = self.parse_ts_type_parameters();
         let (this_param, params) = self.parse_formal_parameters(func_kind, param_kind);
+        if self.scratch_root.is_some() && (params.rest.is_some() || params.items.len() > 32
+            || params.items.iter().any(|p| p.initializer.is_some() || !matches!(p.pattern, BindingPattern::BindingIdentifier(_)))) {
+            return self.unexpected();
+        }
         let return_type = if self.is_ts { self.parse_ts_return_type_annotation() } else { None };
         let body = if self.at(Kind::LCurly) || func_kind == FunctionKind::Expression {
-            Some(self.parse_function_body())
+            let general = preparse_body && self.options.preparse_function_body.is_some() && self.options.enable_ident_hashes && !self.is_ts && !r#async && generator.is_none()
+                && matches!(func_kind, FunctionKind::Declaration | FunctionKind::Expression | FunctionKind::ClassMethod | FunctionKind::ObjectMethod)
+                && params.rest.is_none() && params.items.len() <= 32
+                && params.items.iter().all(|p| p.initializer.is_none() && matches!(p.pattern, BindingPattern::BindingIdentifier(_)));
+            let eligible = self.options.preparse_literal_functions && !self.is_ts && !r#async && generator.is_none()
+                && matches!(func_kind, FunctionKind::Declaration | FunctionKind::Expression)
+                && params.items.is_empty() && params.rest.is_none();
+            if general && let Some(body) = self.preparse_general_function_body(start, &params, id.as_ref(), func_kind, ctx, false) {
+                Some(body)
+            } else if eligible && let Some((body, nodes)) = self.preparse_literal_function_body(start) {
+                self.preparsed_functions.push((self.end_span(start), nodes, id.is_none()));
+                Some(body)
+            } else { Some(self.parse_function_body()) }
         } else {
             None
         };
@@ -422,6 +495,7 @@ impl<'a, C: Config> ParserImpl<'a, C> {
             func_kind,
             FormalParameterKind::FormalParameter,
             &Modifiers::empty(),
+            true,
         )
     }
 
@@ -445,6 +519,7 @@ impl<'a, C: Config> ParserImpl<'a, C> {
             func_kind,
             FormalParameterKind::FormalParameter,
             modifiers,
+            true,
         )
     }
 
@@ -471,6 +546,7 @@ impl<'a, C: Config> ParserImpl<'a, C> {
         r#async: bool,
         generator: Option<u32>,
         func_kind: FunctionKind,
+        computed: bool,
     ) -> ArenaBox<'a, Function<'a>> {
         let start = self.cur_start();
         self.parse_function(
@@ -481,6 +557,9 @@ impl<'a, C: Config> ParserImpl<'a, C> {
             func_kind,
             FormalParameterKind::UniqueFormalParameters,
             &Modifiers::empty(),
+            // Creation keys can depend on an enclosing lexical context. Keep
+            // their owner body intact; its nested functions remain eligible.
+            !computed,
         )
     }
 

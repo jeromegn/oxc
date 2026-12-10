@@ -1329,7 +1329,7 @@ impl<'a> IdentifierReference<'a> {
     pub fn new(span: Span, name: impl Into<Ident<'a>>, builder: &impl GetAstBuilder<'a>) -> Self {
         let builder = builder.builder();
         IdentifierReference {
-            node_id: Cell::new(builder.node_id()),
+            node_id: Cell::new(builder.identifier_reference_id()),
             span,
             name: name.into(),
             reference_id: Default::default(),
@@ -1372,7 +1372,7 @@ impl<'a> IdentifierReference<'a> {
     ) -> Self {
         let builder = builder.builder();
         IdentifierReference {
-            node_id: Cell::new(builder.node_id()),
+            node_id: Cell::new(builder.identifier_reference_id()),
             span,
             name: name.into(),
             reference_id: Cell::new(Some(reference_id)),
@@ -1416,7 +1416,7 @@ impl<'a> BindingIdentifier<'a> {
     pub fn new(span: Span, name: impl Into<Ident<'a>>, builder: &impl GetAstBuilder<'a>) -> Self {
         let builder = builder.builder();
         BindingIdentifier {
-            node_id: Cell::new(builder.node_id()),
+            node_id: Cell::new(builder.binding_identifier_id()),
             span,
             name: name.into(),
             symbol_id: Default::default(),
@@ -1459,7 +1459,7 @@ impl<'a> BindingIdentifier<'a> {
     ) -> Self {
         let builder = builder.builder();
         BindingIdentifier {
-            node_id: Cell::new(builder.node_id()),
+            node_id: Cell::new(builder.binding_identifier_id()),
             span,
             name: name.into(),
             symbol_id: Cell::new(Some(symbol_id)),

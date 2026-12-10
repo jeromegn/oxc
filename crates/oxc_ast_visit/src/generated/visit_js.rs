@@ -1488,6 +1488,7 @@ pub mod walk_js {
     ) {
         // No `AstKind` for this type
         match it {
+            SimpleAssignmentTarget::CallExpression(it) => visitor.visit_call_expression(it),
             SimpleAssignmentTarget::AssignmentTargetIdentifier(it) => {
                 visitor.visit_identifier_reference(it)
             }

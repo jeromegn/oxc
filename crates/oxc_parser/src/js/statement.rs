@@ -1,6 +1,6 @@
 use std::num::NonZeroU32;
 
-use oxc_allocator::{ArenaBox, ArenaVec};
+use oxc_allocator::{ArenaBox, ArenaVec, GetAllocator};
 use oxc_ast::ast::*;
 use oxc_span::{GetSpan, Span};
 use oxc_str::Str;
@@ -36,10 +36,20 @@ impl<'a, C: Config> ParserImpl<'a, C> {
         &mut self,
         in_ts_namespace_body: bool,
     ) -> (ArenaVec<'a, Directive<'a>>, ArenaVec<'a, Statement<'a>>) {
+        self.statement_depth += 1;
+        let regions = (self.statement_depth == 2).then_some(self.statement_regions).flatten();
         let mut directives = ArenaVec::new_in(self);
-        let mut statements = ArenaVec::new_in(self);
+        let mut statements = crate::cursor::AstList::new(self.allocator());
 
         let is_top_level = self.ctx.has_top_level();
+        let body_start = (!is_top_level).then(|| self.prev_token_end - 1);
+        let stream = self.streaming.filter(|stream| stream.selects(body_start));
+        let mut statement_arena = stream.map(|stream| {
+            stream.begin(body_start);
+            crate::streaming::StatementArena::new()
+        });
+        let mut pending = Vec::new();
+        let mut pending_marks = None;
         let stmt_ctx =
             if is_top_level { StatementContext::Program } else { StatementContext::StatementList };
         let is_ambient_block = (is_top_level || in_ts_namespace_body) && self.ctx.has_ambient();
@@ -71,7 +81,28 @@ impl<'a, C: Config> ParserImpl<'a, C> {
                 None
             };
 
+            let parent_allocator = regions.map(|regions| {
+                let parent = self.ast.allocator();
+                self.ast.set_allocator(regions.statement(self.cur_start()));
+                parent
+            });
+            let statement_start = self.cur_start();
+            if stream.is_some() && pending_marks.is_none() {
+                pending_marks = Some((self.preparsed_scopes.len(), self.preparsed_functions.len(), self.preparsed_names.len()));
+            }
+            let stream_parent = statement_arena.as_ref().map(|arena| {
+                let parent = self.ast.allocator();
+                // SAFETY: scratch is boxed for this list's lifetime, and the
+                // allocator is restored before every callback/reset below.
+                self.ast.set_allocator(unsafe { arena.allocator() });
+                parent
+            });
             let stmt = self.parse_statement_list_item(stmt_ctx);
+            if let Some(parent) = stream_parent { self.ast.set_allocator(parent); }
+            if let Some(parent) = parent_allocator {
+                self.ast.set_allocator(parent);
+                regions.unwrap().finish(stmt.span().end);
+            }
 
             // Don't reparse a module declaration: `export` already committed to the
             // Module goal while parsing, so reparsing would record the export twice.
@@ -98,7 +129,17 @@ impl<'a, C: Config> ParserImpl<'a, C> {
                         let string = string.unbox();
                         let src = &self.source_text
                             [string.span.start as usize + 1..string.span.end as usize - 1];
-                        directives.push(Directive::new(span, string, Str::from(src), self));
+                        let directive = Directive::new(span, string, Str::from(src), self);
+                        if let Some(stream) = stream {
+                            // This value was constructed in the parent arena.
+                            // Its raw text borrows source; its decoded string
+                            // belongs to the stable lexer arena. No clone.
+                            stream.event(crate::StatementEvent::Directive { body: body_start, directive: &directive });
+                            directives.push(directive);
+                            self.finish_streamed_statement(Span::new(statement_start, u32::MAX));
+                            statement_arena.as_mut().unwrap().reset(stream, span.end);
+                            pending_marks = None;
+                        } else { directives.push(directive); }
                         continue;
                     }
                     stmt => {
@@ -122,10 +163,29 @@ impl<'a, C: Config> ParserImpl<'a, C> {
                 self.error(diagnostics::statement_in_ambient_context(stmt.span()));
                 reported_ambient_statement = true;
             }
-            statements.push(stmt);
+            if let Some(stream) = stream {
+                let span = stmt.span();
+                self.finish_streamed_statement(Span::new(statement_start, u32::MAX));
+                pending.push(stmt);
+                if pending.len() >= stream.group || statement_arena.as_ref().unwrap().full() {
+                    self.publish_streamed_statement(body_start, &pending, pending_marks.take().unwrap());
+                    pending.clear();
+                    statement_arena.as_mut().unwrap().reset(stream, span.end);
+                }
+            } else { statements.push(stmt); }
         }
 
-        (directives, statements)
+        if let Some(stream) = stream {
+            if let Some(last) = pending.last() {
+                let end = last.span().end;
+                self.publish_streamed_statement(body_start, &pending, pending_marks.take().unwrap());
+                pending.clear();
+                statement_arena.as_mut().unwrap().reset(stream, end);
+            }
+            stream.event(crate::StatementEvent::End { body: body_start });
+        }
+        self.statement_depth -= 1;
+        (directives, statements.into_arena())
     }
 
     /// `StatementListItem`[Yield, Await, Return] :

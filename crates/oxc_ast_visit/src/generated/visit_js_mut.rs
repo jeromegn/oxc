@@ -1522,6 +1522,7 @@ pub mod walk_js_mut {
     ) {
         // No `AstType` for this type
         match it {
+            SimpleAssignmentTarget::CallExpression(it) => visitor.visit_call_expression(it),
             SimpleAssignmentTarget::AssignmentTargetIdentifier(it) => {
                 visitor.visit_identifier_reference(it)
             }
